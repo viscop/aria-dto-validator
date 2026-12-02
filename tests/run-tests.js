@@ -1,5 +1,6 @@
 var fs = require("fs");
 var path = require("path");
+var runArrayCases = require("./array-cases");
 
 var rootDir = path.resolve(__dirname, "..");
 var casesDir = path.join(__dirname, "cases");
@@ -599,7 +600,7 @@ function runPolicyMutationIsolationCase() {
 }
 
 /**
- * Runs all JSON test cases and exits with a non-zero code if any case fails.
+ * Runs all test cases and exits with a non-zero code if any case fails.
  *
  * @returns {void}
  */
@@ -637,50 +638,26 @@ function main() {
         }
     }
 
-    var mutationOutcome = runPolicyMutationIsolationCase();
-    if (mutationOutcome.failures.length > 0) {
-        failed.push(mutationOutcome);
-        console.log("FAIL " + mutationOutcome.fileName + " - " + mutationOutcome.name);
-        for (var mf = 0; mf < mutationOutcome.failures.length; mf++) {
-            console.log("  - " + mutationOutcome.failures[mf]);
-        }
-        console.log("  result: " + JSON.stringify(mutationOutcome.result));
-    } else {
-        console.log("PASS " + mutationOutcome.fileName + " - " + mutationOutcome.name);
-    }
-
-    var contextOutcomes = runContextCodeCases();
-    for (var c = 0; c < contextOutcomes.length; c++) {
-        var contextOutcome = contextOutcomes[c];
-        if (contextOutcome.failures.length > 0) {
-            failed.push(contextOutcome);
-            console.log("FAIL " + contextOutcome.fileName + " - " + contextOutcome.name);
-            for (var cf = 0; cf < contextOutcome.failures.length; cf++) {
-                console.log("  - " + contextOutcome.failures[cf]);
+    var inlineOutcomes = [runPolicyMutationIsolationCase()].concat(
+        runContextCodeCases(),
+        runLazyProviderCases(),
+        runArrayCases(createValidatorAction(), systemShim)
+    );
+    inlineOutcomes.forEach(function (outcome) {
+        if (outcome.failures.length > 0) {
+            failed.push(outcome);
+            console.log("FAIL " + outcome.fileName + " - " + outcome.name);
+            for (var f = 0; f < outcome.failures.length; f++) {
+                console.log("  - " + outcome.failures[f]);
             }
-            console.log("  result: " + JSON.stringify(contextOutcome.result));
+            if (outcome.result) console.log("  result: " + JSON.stringify(outcome.result));
         } else {
-            console.log("PASS " + contextOutcome.fileName + " - " + contextOutcome.name);
+            console.log("PASS " + outcome.fileName + " - " + outcome.name);
         }
-    }
-
-    var lazyProviderOutcomes = runLazyProviderCases();
-    for (var l = 0; l < lazyProviderOutcomes.length; l++) {
-        var lazyProviderOutcome = lazyProviderOutcomes[l];
-        if (lazyProviderOutcome.failures.length > 0) {
-            failed.push(lazyProviderOutcome);
-            console.log("FAIL " + lazyProviderOutcome.fileName + " - " + lazyProviderOutcome.name);
-            for (var lf = 0; lf < lazyProviderOutcome.failures.length; lf++) {
-                console.log("  - " + lazyProviderOutcome.failures[lf]);
-            }
-            console.log("  result: " + JSON.stringify(lazyProviderOutcome.result));
-        } else {
-            console.log("PASS " + lazyProviderOutcome.fileName + " - " + lazyProviderOutcome.name);
-        }
-    }
+    });
 
     console.log("");
-    console.log("Executed " + (files.length + 1 + contextOutcomes.length + lazyProviderOutcomes.length) + " test case(s), " + failed.length + " failed.");
+    console.log("Executed " + (files.length + inlineOutcomes.length) + " test case(s), " + failed.length + " failed.");
 
     if (failed.length > 0) {
         process.exit(1);

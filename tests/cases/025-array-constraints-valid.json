@@ -1,0 +1,34 @@
+{
+  "name": "array rules accept direct arrays, wildcards, and projections",
+  "userDTO": {
+    "ids": ["a", "b"],
+    "FwRules": [{ "Id": "a" }, { "Id": "b" }],
+    "mixed": [2, "2", true],
+    "repeated": [1, 1, 2],
+    "single": [false]
+  },
+  "policy": [
+    { "path": "ids", "type": "array", "eq": ["a", "b"], "neq": ["b", "a"], "anyOf": [[], ["a", "b"]], "strictPath": true },
+    { "path": "ids[*]", "type": "array", "eq": ["a", "b"] },
+    { "path": "FwRules[*].Id", "type": "array", "eq": ["b", "a"], "ignoreOrder": true, "strictPath": true },
+    { "path": "mixed", "type": "array", "eq": [true, "2", 2], "ignoreOrder": true, "unique": true },
+    {
+      "path": "repeated",
+      "type": "array",
+      "eq": [2, 1, 1],
+      "neq": [1, 2, 2],
+      "anyOf": [[1, 2, 2], [1, 2, 1]],
+      "ignoreOrder": true,
+      "contains": [1, 2, 2],
+      "notContains": [3, 3, "1"],
+      "allowedValues": [1, 2],
+      "notAllowedValues": ["1", false],
+      "length": 3,
+      "minLength": 3,
+      "maxLength": 3,
+      "unique": false
+    },
+    { "path": "single[*]", "type": "array", "eq": [false], "neq": [], "length": 1 }
+  ],
+  "expected": { "valid": true }
+}

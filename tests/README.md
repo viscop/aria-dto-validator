@@ -12,7 +12,7 @@ From the repository root:
 node tests/run-tests.js
 ```
 
-The runner loads `validateDto.js` or `validateDto`, wraps it like an Aria/vRO Action, and executes every JSON file in `tests/cases`.
+The runner loads `validateDto.js` or `validateDto`, wraps it like an Aria/vRO Action, and runs the JSON fixtures in `tests/cases` and the JavaScript cases for callbacks, providers, and array integration.
 
 ## Run From VSCode
 
