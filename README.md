@@ -25,6 +25,8 @@ The article explains the motivation behind the validator, shows why UI validatio
 - [Quick Start](#quick-start)
 - [Path Syntax](#path-syntax)
 - [Rule Structure](#rule-structure)
+- [Fail-Fast Validation](#fail-fast-validation)
+- [Lazy Allowed-Value Providers](#lazy-allowed-value-providers)
 - [String Rules](#string-rules)
 - [Number Rules](#number-rules)
 - [Boolean Rules](#boolean-rules)
@@ -33,6 +35,7 @@ The article explains the motivation behind the validator, shows why UI validatio
 - [Object Comparison with backendDTO](#object-comparison-with-backenddto)
 - [Missing Values](#missing-values)
 - [Custom Messages](#custom-messages)
+- [Context Codes](#context-codes)
 - [Reusable Policy Building Blocks](#reusable-policy-building-blocks)
 - [Complete Workflow Example](#complete-workflow-example)
 - [Developer Notes](#developer-notes)
@@ -98,7 +101,7 @@ var result = System.getModule("ch.org.security.validation").validateDto(
 );
 ```
 
-Pure JSON policies are useful when rules should be stored in configuration, read from external sources, or shared between form actions and workflows. Keep in mind that JSON cannot contain JavaScript functions, so dynamic `errorMessage`, `missingMessage`, or `warningMessage` functions are only available when the policy is built as JavaScript.
+Pure JSON policies are useful when rules should be stored in configuration, read from external sources, or shared between form actions and workflows. Keep in mind that JSON cannot contain JavaScript functions, so dynamic message callbacks and lazy `allowedValues` or `notAllowedValues` providers are available only when the policy is built as JavaScript.
 
 The same applies to regular expressions. JSON has no native regular expression type, so JSON-based policies must store regex patterns as strings:
 
@@ -244,6 +247,7 @@ Common options:
 | `missingMessage` | Custom message for missing paths as a string or function.         |
 | `warningMessage` | Custom warning message for `onMissing: "warn"`.                   |
 | `strictPath`     | Requires explicit array traversal. Defaults to `false`.           |
+| `stopOnFailure`  | Stops policy evaluation when this rule produces an error.          |
 
 `anyMatch` and `noneMatch` cannot be enabled at the same time. Array rules reject `anyMatch`, `noneMatch`, and `join`.
 
@@ -265,6 +269,99 @@ var policy = [
   },
 ];
 ```
+
+## Fail-Fast Validation
+
+Rules are evaluated in policy order. By default, validation continues after a failed rule so that all applicable errors can be returned together.
+
+Set `stopOnFailure: true` on a rule when later rules must only run after that rule succeeds. This is useful for security gates, prerequisite checks, or validations whose later steps assume that the input already has a safe format.
+
+```javascript
+var policy = [
+  {
+    path: "commandParameter",
+    type: "string",
+    regex: "^(?!-)[A-Za-z0-9._-]+$",
+    onMissing: "fail",
+    stopOnFailure: true,
+    errorMessage: "The command parameter contains unsafe characters.",
+  },
+  {
+    path: "commandParameter",
+    type: "string",
+    allowedValues: ["start", "stop", "status"],
+    onMissing: "fail",
+    errorMessage: "The command parameter is not approved.",
+  },
+];
+```
+
+If the regular expression check fails, the `allowedValues` rule is not evaluated. If the first rule succeeds, validation continues with the allowlist check.
+
+`stopOnFailure` applies only to errors produced by the current rule. Warnings do not stop evaluation. If the option is omitted or set to `false`, the existing error-collection behavior is preserved. The validator still checks the structure of the complete policy before evaluating DTO values, so malformed later rules are rejected even when an earlier validation rule would stop evaluation.
+
+## Lazy Allowed-Value Providers
+
+`allowedValues` and `notAllowedValues` can be configured either as arrays or as synchronous provider functions. A provider is called only when validation reaches that option. Earlier checks in the same rule must succeed first, and a provider in a later rule is not called when an earlier `stopOnFailure` rule fails.
+
+This is useful when values require a backend lookup that should only happen after the input has passed inexpensive format and security checks.
+
+```javascript
+var policy = [
+  {
+    path: "newMountpoint",
+    type: "string",
+    nullOrEmpty: true,
+    minLength: 2,
+    maxLength: 50,
+    regex: /^\/[a-zA-Z0-9]+(\/[a-zA-Z0-9]+)*$/,
+    notAllowedValues: function (ctx) {
+      if (ctx.userDTO.osFamily === "WIN") {
+        return null;
+      }
+
+      return System.getModule("com.example.vm")
+        .getMountPoints(ctx.userDTO.vmName)
+        .map(function (item) {
+          return item.mountpoint;
+        });
+    },
+    errorMessage: function (ctx) {
+      switch (ctx.code) {
+        case "string.regex":
+          return "The mount point contains invalid characters.";
+        case "string.notAllowedValues":
+          return "The mount point is already in use.";
+        case "rule.notAllowedValues.providerException":
+          return "Existing mount points could not be loaded.";
+        default:
+          return "The mount point is invalid: " + ctx.reason;
+      }
+    },
+  },
+];
+```
+
+For `null`, an empty string with `nullOrEmpty: true`, a failed length check, or a failed `regex`, the provider in this example is not called. If the provider returns `null` or `undefined`, the corresponding `allowedValues` or `notAllowedValues` constraint is disabled for that value.
+
+Providers receive the following context:
+
+| Field             | Content                                                        |
+| ----------------- | -------------------------------------------------------------- |
+| `value`           | The current value after type coercion and earlier processing.  |
+| `option`          | `allowedValues` or `notAllowedValues`.                         |
+| `rule` / `schema` | The current internally cloned rule.                            |
+| `userDTO`         | The full user DTO.                                             |
+| `backendDTO`      | The full backend DTO.                                          |
+| `path` / `paths`  | The path or path list associated with the current value set.   |
+
+Provider functions must be synchronous and must return an array, `null`, or `undefined`. Promises are not supported. Scalar rules invoke a provider once per resolved value that reaches the option. Array rules invoke it once per collection that reaches the option and pass the whole collection as `ctx.value`.
+
+If a provider throws an exception, validation fails with `rule.allowedValues.providerException` or `rule.notAllowedValues.providerException`. A provider that returns an unsupported value or an invalid list produces `rule.allowedValues.invalid` or `rule.notAllowedValues.invalid`.
+
+For numeric range input, `allowedValues` remains required because the requested range cannot be validated without coverage data. A lazy `allowedValues` provider returning `null` or `undefined` therefore produces `number.range.allowedValuesRequired`.
+
+Provider functions are available only in JavaScript policies. JSON policies cannot contain functions and must continue to use static arrays.
 
 ## String Rules
 
@@ -293,8 +390,8 @@ Supported options:
 | `startsWith`, `endsWith`           | Prefix or suffix checks.                                    |
 | `contains`, `notContains`          | Required or forbidden substring.                            |
 | `anyOf`                            | List of alternative conditions, such as `const` or `regex`. |
-| `allowedValues`                    | List of allowed strings.                                    |
-| `notAllowedValues`                 | List of forbidden strings.                                  |
+| `allowedValues`                    | Allowed strings as an array or synchronous provider function. |
+| `notAllowedValues`                 | Forbidden strings as an array or synchronous provider function. |
 
 `allowedValues` and `notAllowedValues` must contain only strings. Both comparisons are case-sensitive by default and respect `ignoreCase: true`.
 
@@ -346,8 +443,8 @@ Supported options:
 | `gt`, `gte`, `lt`, `lte` | Comparison operators.                                                                 |
 | `eq`, `neq`              | Must equal or must not equal.                                                         |
 | `multipleOf`             | Must be a multiple of the configured value.                                           |
-| `allowedValues`          | Allowed numbers or ranges, for example `[22, "80-90", 443]`.                          |
-| `notAllowedValues`       | Forbidden numbers or ranges.                                                          |
+| `allowedValues`          | Allowed numbers/ranges as an array or synchronous provider function.                  |
+| `notAllowedValues`       | Forbidden numbers/ranges as an array or synchronous provider function.                |
 | `allowRangeInput`        | Allows inputs such as `"4609-4615"` if the range is fully covered by `allowedValues`. |
 
 `notAllowedValues` supports the same number and range notation as `allowedValues`. This is useful for reserved ports or blocked numeric ranges:
@@ -487,8 +584,8 @@ Array rules take their comparison values from the policy and can run without `ba
 | `anyOf` | The collection must equal at least one alternative. Provide a non-empty list of primitive arrays. | Unset |
 | `contains` | Every value in this primitive array must occur in the collection. | Unset |
 | `notContains` | No value in this primitive array may occur in the collection. | Unset |
-| `allowedValues` | Every collection element must occur in this primitive array. | Unset |
-| `notAllowedValues` | No collection element may occur in this primitive array. | Unset |
+| `allowedValues` | Every collection element must occur in the primitive array supplied directly or by a synchronous provider. | Unset |
+| `notAllowedValues` | No collection element may occur in the primitive array supplied directly or by a synchronous provider. | Unset |
 | `length` | Requires an exact element count. | Unset |
 | `minLength` | Requires at least this many elements. | Unset |
 | `maxLength` | Allows at most this many elements. | Unset |
@@ -497,9 +594,13 @@ Array rules take their comparison values from the policy and can run without `ba
 
 All configured constraints must pass. Length constraints take non-negative integers and must be consistent with each other. Equality always compares the full array and counts duplicates. For example, `[1, 1, 2]` equals `[2, 1, 1]` with `ignoreOrder: true` and differs from `[1, 2, 2]`. Membership checks do not count occurrences, so `[1]` satisfies `contains: [1, 1]`.
 
+Array rules check collection shape, length, uniqueness, equality, and containment before resolving `allowedValues` and `notAllowedValues` in that order.
+
 Given `ids: ["a", "b"]` and `FwRules: [{ Id: "a" }, { Id: "b" }]` in `userDTO`, `ids`, `ids[*]`, and `FwRules[*].Id` all select the collection `["a", "b"]`. A direct path selects the array itself. A wildcard path collects the selected values in path order. Nested arrays require explicit indexing or expansion in the path. For example, `groups[*].ids[*]` selects elements of the inner arrays, while `groups[*].ids` selects the inner arrays as elements and fails primitive array validation. With `strictPath: true`, `ids` is valid when it selects the final array and `FwRules.Id` requires an explicit index or wildcard.
 
 An existing empty array is evaluated against the rule, including when an empty wildcard expansion yields `[]`. An absent property, missing intermediate property, out-of-range index, or incomplete wildcard projection uses `onMissing` (`pass` by default, `warn`, or `fail`). For example, `FwRules[*].Id` uses `onMissing` when an item lacks `Id`, even if the IDs found so far match `eq`. Incompatible values fail validation, including when another branch of the same projection is missing. Use `errorMessage`, `missingMessage`, and `warningMessage` to customize the corresponding messages.
+
+Set `stopOnFailure: true` on an array rule to stop after an array failure, a path error, or a missing-value error. Missing-value warnings allow later rules to run. Array constraints use `array.*` codes in `errorMessage` callbacks. Missing-value callbacks receive `path.missing`, path syntax and `strictPath` errors use `path.resolve`, and provider failures use the shared `rule.*` codes. See [Context Codes](#context-codes).
 
 ```javascript
 var policy = [
@@ -510,7 +611,11 @@ var policy = [
     ignoreOrder: true,
     unique: true,
     onMissing: "fail",
-    errorMessage: "The selected firewall rules do not match the approved rules."
+    stopOnFailure: true,
+    errorMessage: function (ctx) {
+      if (ctx.code === "array.eq") return "The selected firewall rules do not match the approved rules.";
+      return ctx.reason;
+    }
   },
   {
     path: "ports",
@@ -622,11 +727,20 @@ Possible values:
 
 ```javascript
 {
-  path: "cpu",
-  type: "number",
-  max: 8,
+  path: "commandParameter",
+  type: "string",
+  regex: "^(?!-)[A-Za-z0-9._-]+$",
+  allowedValues: ["start", "stop", "status"],
   errorMessage: function (ctx) {
-    return "CPU value is invalid: " + ctx.reason;
+    if (ctx.code === "string.regex") {
+      return "The command parameter contains unsafe characters.";
+    }
+
+    if (ctx.code === "string.allowedValues") {
+      return "The command parameter is not approved.";
+    }
+
+    return "The command parameter is invalid: " + ctx.reason;
   }
 }
 ```
@@ -640,7 +754,109 @@ Depending on the situation, the context contains:
 | `backendDTO`      | The full backend DTO.                      |
 | `value`           | The validated value, if available.         |
 | `path` / `paths`  | Affected path or path list.                |
+| `option`          | The lazy option involved, if applicable.   |
+| `code`             | Stable, machine-readable validation code.  |
 | `reason`          | Technical reason for the validation error. |
+
+Use `ctx.code` when message behavior depends on the failed validation. Codes are part of the public policy interface and are intended for programmatic comparisons. `ctx.reason` is a human-readable technical description and may contain additional details, so it should primarily be used for diagnostics or as a fallback message.
+
+When a rule contains several constraints, they are checked in their documented implementation order and validation returns from that rule after its first failed constraint. For example, a string rule checks `regex` before `allowedValues`. The callback therefore receives `string.regex` when the format is unsafe, or `string.allowedValues` when the format is valid but the value is not in the allowlist.
+
+## Context Codes
+
+Context codes identify why a message callback was invoked. Type-specific codes describe value validation failures. Rule, path, and object codes describe policy-level or resolution failures.
+
+### String Codes
+
+| Code                      | Meaning                                      |
+| ------------------------- | -------------------------------------------- |
+| `string.empty`            | The value is null or empty.                  |
+| `string.type`             | The value is not a string.                   |
+| `string.minLength`        | The value is shorter than `minLength`.       |
+| `string.maxLength`        | The value is longer than `maxLength`.        |
+| `string.length`           | The value does not have the required length. |
+| `string.regex`            | The value does not match `regex`.            |
+| `string.eq`               | The value does not satisfy `eq`.             |
+| `string.neq`              | The value does not satisfy `neq`.            |
+| `string.startsWith`       | The value does not have the required prefix. |
+| `string.endsWith`         | The value does not have the required suffix. |
+| `string.contains`         | A required substring is missing.             |
+| `string.notContains`      | A forbidden substring is present.            |
+| `string.anyOf`            | No `anyOf` condition matched.                |
+| `string.allowedValues`    | The value is not in `allowedValues`.         |
+| `string.notAllowedValues` | The value is in `notAllowedValues`.          |
+
+### Number Codes
+
+| Code                                  | Meaning                                                        |
+| ------------------------------------- | -------------------------------------------------------------- |
+| `number.empty`                        | The value is null or empty.                                    |
+| `number.format`                       | The value does not use a supported numeric format.             |
+| `number.type`                         | The value cannot be interpreted as a number.                   |
+| `number.integerOnly`                  | The value is not an integer.                                   |
+| `number.min` / `number.max`           | The value is outside the inclusive minimum or maximum.         |
+| `number.gt` / `number.gte`            | The value does not satisfy the configured lower comparison.    |
+| `number.lt` / `number.lte`            | The value does not satisfy the configured upper comparison.    |
+| `number.eq` / `number.neq`            | The value does not satisfy the equality comparison.            |
+| `number.multipleOf`                   | The value is not a multiple of the configured number.          |
+| `number.allowedValues`                | The value or range is not covered by `allowedValues`.          |
+| `number.allowedValues.invalid`        | `allowedValues` is empty or cannot form valid intervals.       |
+| `number.notAllowedValues`             | The value is covered by `notAllowedValues`.                    |
+| `number.range.format`                 | A range input has an invalid format.                           |
+| `number.range.allowedValuesRequired`  | A range input was used without `allowedValues`.                |
+| `number.range.comparisonConflict`     | Range input was combined with an incompatible comparison rule. |
+
+### Boolean and Date Codes
+
+| Code                                      | Meaning                                                |
+| ----------------------------------------- | ------------------------------------------------------ |
+| `boolean.format`                          | A string or number is not a supported boolean format. |
+| `boolean.type`                            | The value is not a boolean after coercion.             |
+| `boolean.eq` / `boolean.neq`              | The value does not satisfy the equality comparison.    |
+| `date.empty`                              | The date value is null or empty.                       |
+| `date.format`                             | A date string cannot be parsed.                        |
+| `date.type`                               | The value does not use a supported date type.          |
+| `date.offset`                             | The date is outside the allowed offset tolerance.      |
+| `date.eq`                                 | The date does not equal the configured date.           |
+| `date.min` / `date.max`                   | The date is outside a configured boundary.             |
+| `date.max.invalid`                        | The configured maximum date is invalid.                |
+| `date.gt` / `date.gte`                    | The date does not satisfy the lower comparison.        |
+| `date.lt` / `date.lte`                    | The date does not satisfy the upper comparison.        |
+
+### Array Codes
+
+| Code | Meaning |
+| ---- | ------- |
+| `array.type` | The resolved value or a traversal target has an incompatible type. |
+| `array.element` | An array element is outside the supported primitive types. |
+| `array.sparse` | A resolved array or traversed index has a hole. |
+| `array.length` | The collection has a different element count from `length`. |
+| `array.minLength` / `array.maxLength` | The element count is outside a configured bound. |
+| `array.unique` | The collection contains duplicate elements. |
+| `array.eq` / `array.neq` | The collection fails the configured equality comparison. |
+| `array.anyOf` | The collection matches none of the alternative arrays. |
+| `array.contains` | A required element is missing. |
+| `array.notContains` | A forbidden element is present. |
+| `array.allowedValues` | An element falls outside `allowedValues`. |
+| `array.notAllowedValues` | An element occurs in `notAllowedValues`. |
+
+### Rule, Path, and Object Codes
+
+| Code                                      | Meaning                                                       |
+| ----------------------------------------- | ------------------------------------------------------------- |
+| `path.missing`                            | A configured path did not resolve and `onMissing` handled it. |
+| `path.resolve`                            | A normal or multi-path expression could not be resolved.      |
+| `path.joinResolve`                        | A joined path expression could not be resolved.               |
+| `rule.anyMatch`                           | No resolved value satisfied an `anyMatch` rule.               |
+| `rule.noneMatch`                          | A resolved value satisfied a `noneMatch` rule.                |
+| `rule.allowedValues.invalid`              | `allowedValues` has an unsupported shape or entry type.       |
+| `rule.notAllowedValues.invalid`           | `notAllowedValues` has an unsupported shape or entry type.    |
+| `rule.allowedValues.providerException`    | The `allowedValues` provider threw an exception.               |
+| `rule.notAllowedValues.providerException` | The `notAllowedValues` provider threw an exception.            |
+| `object.compare`                          | An object comparison failed.                                  |
+| `object.compareException`                 | An object comparison raised an exception.                     |
+
+For aggregate rules, the callback receives the aggregate code. For example, a failed `anyMatch` rule reports `rule.anyMatch`, even when the individual values failed because of `string.regex` or `string.allowedValues`. Use separate rules when each underlying constraint needs its own final message.
 
 ## Reusable Policy Building Blocks
 

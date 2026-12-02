@@ -12,7 +12,7 @@ From the repository root:
 node tests/run-tests.js
 ```
 
-The runner loads `validateDto.js` or `validateDto`, wraps it like an Aria/vRO Action, and executes every JSON file in `tests/cases`.
+The runner loads `validateDto.js` or `validateDto`, wraps it like an Aria/vRO Action, and runs the JSON fixtures in `tests/cases` and the JavaScript cases for callbacks, providers, and array integration.
 
 ## Run From VSCode
 
@@ -34,15 +34,34 @@ Each test case is a plain JSON document:
 
 ```json
 {
-  "name": "basic valid request",
-  "userDTO": {},
+  "name": "stop after failed gate",
+  "userDTO": { "value": "invalid" },
   "backendDTO": {},
-  "policy": [],
+  "policy": [
+    {
+      "path": "value",
+      "type": "string",
+      "allowedValues": ["valid"],
+      "stopOnFailure": true,
+      "errorMessage": "Expected message fragment"
+    },
+    {
+      "path": "value",
+      "type": "string",
+      "eq": "other",
+      "errorMessage": "Message from a skipped rule"
+    }
+  ],
   "expected": {
-    "valid": true
+    "valid": false,
+    "errorCount": 1,
+    "errorIncludes": ["Expected message fragment"],
+    "errorExcludes": ["Message from a skipped rule"]
   }
 }
 ```
+
+Expected results can use `errorIncludes` and `warningIncludes` for required message fragments, `errorExcludes` and `warningExcludes` for forbidden fragments, and `errorCount` or `warningCount` for exact list sizes. Function-based message callbacks and lazy `allowedValues` or `notAllowedValues` providers are covered by inline JavaScript cases in the test runner because functions cannot be represented in JSON fixtures.
 
 JSON policies stored as strings can be tested with `policyJson`. The runner parses `policyJson` before calling the validator, which mirrors how a workflow would parse a policy loaded from an Aria Configuration Element.
 

@@ -127,5 +127,182 @@ module.exports = function runArrayCases(action, systemShim) {
         assert.strictEqual(rule.errorMessage, message);
     });
 
+    check("array failures expose structured codes and existing callback context", function () {
+        var backend = { requestId: "request-1" };
+        var cases = [
+            { value: 1, code: "array.type" },
+            { value: {}, path: "ids[*]", code: "array.type" },
+            { value: [null], code: "array.element" },
+            { value: [null], path: "ids[*]", code: "array.element" },
+            { value: new Array(1), code: "array.sparse" },
+            { value: new Array(1), path: "ids[*]", code: "array.sparse" },
+            { length: 2, code: "array.length" },
+            { minLength: 2, code: "array.minLength" },
+            { maxLength: 0, code: "array.maxLength" },
+            { unique: true, value: [1, 1], code: "array.unique" },
+            { eq: [2], path: "ids[*]", code: "array.eq" },
+            { neq: [1], code: "array.neq" },
+            { anyOf: [["1"]], code: "array.anyOf" },
+            { contains: ["1"], code: "array.contains" },
+            { notContains: [1], code: "array.notContains" },
+            { allowedValues: ["1"], code: "array.allowedValues" },
+            { notAllowedValues: [1], code: "array.notAllowedValues" },
+            { path: "ids[", code: "path.resolve" },
+            { path: "ids.Id", strictPath: true, code: "path.resolve" }
+        ];
+
+        cases.forEach(function (test) {
+            var dto = { ids: Object.prototype.hasOwnProperty.call(test, "value") ? test.value : [1] };
+            var received = [];
+            var rule = {
+                type: "array",
+                path: test.path || "ids",
+                errorMessage: function (ctx) { received.push(ctx); return ctx.code; }
+            };
+            Object.keys(test).forEach(function (name) {
+                if (name !== "value" && name !== "code" && name !== "path") rule[name] = test[name];
+            });
+
+            assert.deepStrictEqual(action([rule], dto, backend, systemShim), {
+                valid: false, errors: [test.code], warnings: []
+            }, JSON.stringify(test));
+            assert.strictEqual(received.length, 1);
+            var ctx = received[0];
+            assert.strictEqual(ctx.rule, ctx.schema);
+            assert.notStrictEqual(ctx.rule, rule);
+            assert.strictEqual(ctx.userDTO, dto);
+            assert.strictEqual(ctx.backendDTO, backend);
+            assert.strictEqual(ctx.path, rule.path);
+            assert.strictEqual(typeof ctx.reason, "string");
+            if (test.code === "array.eq") {
+                assert.strictEqual(ctx.paths, "ids[*]");
+                assert.deepStrictEqual(ctx.value, [1]);
+            }
+            if (test.code === "path.resolve") assert.ok(ctx.error instanceof Error);
+        });
+    });
+
+    check("a failing array gate skips later providers even when its message is a duplicate", function () {
+        var providerCalls = 0;
+        var dto = { id: "blocked", ids: [1] };
+        var policy = [
+            { type: "string", path: "id", eq: "approved", errorMessage: "Gate failed" },
+            {
+                type: "array", path: "ids", eq: [2], stopOnFailure: true,
+                errorMessage: function (ctx) { return ctx.code === "array.eq" ? "Gate failed" : ctx.code; }
+            },
+            {
+                type: "number", path: "ids[*]",
+                allowedValues: function () { providerCalls++; return [1]; }
+            }
+        ];
+
+        assert.deepStrictEqual(action(policy, dto, undefined, systemShim), {
+            valid: false, errors: ["Gate failed"], warnings: []
+        });
+        assert.strictEqual(providerCalls, 0);
+
+        policy[1].stopOnFailure = false;
+        assert.strictEqual(action(policy, dto, undefined, systemShim).valid, false);
+        assert.strictEqual(providerCalls, 1);
+
+        policy[1].stopOnFailure = true;
+        policy[1].eq = [1];
+        assert.strictEqual(action(policy, dto, undefined, systemShim).valid, false);
+        assert.strictEqual(providerCalls, 2);
+    });
+
+    check("array path errors and missing-value modes participate in fail-fast", function () {
+        var dto = { groups: [{ Id: "a" }, {}], port: 443 };
+        var providerCalls = 0;
+        function message(ctx) { return ctx.code; }
+        var rule = {
+            type: "array", path: "groups[*].Id", eq: ["a"], stopOnFailure: true, onMissing: "fail",
+            missingMessage: message, warningMessage: message, errorMessage: message
+        };
+        var policy = [rule, {
+            type: "number", path: "port",
+            notAllowedValues: function () { providerCalls++; return [80]; }
+        }];
+
+        assert.deepStrictEqual(action(policy, dto, undefined, systemShim), {
+            valid: false, errors: ["path.missing"], warnings: []
+        });
+        assert.strictEqual(providerCalls, 0);
+
+        rule.onMissing = "warn";
+        assert.deepStrictEqual(action(policy, dto, undefined, systemShim), {
+            valid: true, errors: [], warnings: ["path.missing"]
+        });
+        assert.strictEqual(providerCalls, 1);
+
+        rule.path = "groups[";
+        assert.deepStrictEqual(action(policy, dto, undefined, systemShim), {
+            valid: false, errors: ["path.resolve"], warnings: []
+        });
+        assert.strictEqual(providerCalls, 1);
+    });
+
+    check("lazy array providers receive the complete collection and run after earlier constraints", function () {
+        var dto = { groups: [{ Id: "1" }, { Id: 1 }] };
+        var backend = { allowed: Object.freeze([1, "1"]) };
+        var calls = [];
+        var rule = {
+            type: "array", path: "groups[*].Id", length: 2,
+            allowedValues: function (ctx) { calls.push(ctx); return ctx.backendDTO.allowed; },
+            notAllowedValues: function (ctx) { calls.push(ctx); return [2, false]; },
+            errorMessage: function (ctx) { return ctx.code; }
+        };
+
+        assert.strictEqual(action([rule], dto, backend, systemShim).valid, true);
+        assert.deepStrictEqual(calls.map(function (ctx) { return ctx.option; }), ["allowedValues", "notAllowedValues"]);
+        calls.forEach(function (ctx) {
+            assert.deepStrictEqual(ctx.value, ["1", 1]);
+            assert.strictEqual(ctx.path, rule.path);
+            assert.strictEqual(ctx.paths, rule.path);
+            assert.strictEqual(ctx.userDTO, dto);
+            assert.strictEqual(ctx.backendDTO, backend);
+            assert.strictEqual(ctx.rule, ctx.schema);
+            assert.notStrictEqual(ctx.rule, rule);
+        });
+
+        calls.length = 0;
+        assert.deepStrictEqual(action([rule], { groups: [] }, backend, systemShim).errors, ["array.length"]);
+        assert.strictEqual(calls.length, 0);
+
+        assert.deepStrictEqual(action([rule], { groups: [{ Id: "1" }, { Id: 2 }] }, backend, systemShim).errors,
+            ["array.allowedValues"]);
+        assert.deepStrictEqual(calls.map(function (ctx) { return ctx.option; }), ["allowedValues"]);
+
+        rule.allowedValues = function () { return null; };
+        rule.notAllowedValues = function () { return [1]; };
+        assert.deepStrictEqual(action([rule], dto, backend, systemShim).errors, ["array.notAllowedValues"]);
+        rule.notAllowedValues = function () { return undefined; };
+        assert.strictEqual(action([rule], dto, backend, systemShim).valid, true);
+    });
+
+    check("array providers use shared codes for exceptions and invalid lists", function () {
+        ["allowedValues", "notAllowedValues"].forEach(function (option) {
+            var exception = new Error("backend lookup failed");
+            var received;
+            var rule = {
+                type: "array", path: "ids",
+                errorMessage: function (ctx) { received = ctx; return ctx.code; }
+            };
+
+            rule[option] = function () { throw exception; };
+            assert.deepStrictEqual(run(rule, { ids: [1] }).errors, ["rule." + option + ".providerException"]);
+            assert.strictEqual(received.option, option);
+            assert.strictEqual(received.error, exception);
+
+            ["1", [undefined], new Array(1)].forEach(function (list) {
+                rule[option] = function () { return list; };
+                assert.deepStrictEqual(run(rule, { ids: [1] }).errors, ["rule." + option + ".invalid"]);
+                assert.strictEqual(received.option, option);
+                assert.deepStrictEqual(received.value, [1]);
+            });
+        });
+    });
+
     return outcomes;
 };
