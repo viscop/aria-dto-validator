@@ -1,5 +1,6 @@
 var fs = require("fs");
 var path = require("path");
+var runArrayCases = require("./array-cases");
 
 var rootDir = path.resolve(__dirname, "..");
 var casesDir = path.join(__dirname, "cases");
@@ -209,7 +210,7 @@ function runPolicyMutationIsolationCase() {
 }
 
 /**
- * Runs all JSON test cases and exits with a non-zero code if any case fails.
+ * Runs all test cases and exits with a non-zero code if any case fails.
  *
  * @returns {void}
  */
@@ -247,20 +248,22 @@ function main() {
         }
     }
 
-    var mutationOutcome = runPolicyMutationIsolationCase();
-    if (mutationOutcome.failures.length > 0) {
-        failed.push(mutationOutcome);
-        console.log("FAIL " + mutationOutcome.fileName + " - " + mutationOutcome.name);
-        for (var mf = 0; mf < mutationOutcome.failures.length; mf++) {
-            console.log("  - " + mutationOutcome.failures[mf]);
+    var inlineOutcomes = [runPolicyMutationIsolationCase()].concat(runArrayCases(createValidatorAction(), systemShim));
+    inlineOutcomes.forEach(function (outcome) {
+        if (outcome.failures.length > 0) {
+            failed.push(outcome);
+            console.log("FAIL " + outcome.fileName + " - " + outcome.name);
+            for (var f = 0; f < outcome.failures.length; f++) {
+                console.log("  - " + outcome.failures[f]);
+            }
+            if (outcome.result) console.log("  result: " + JSON.stringify(outcome.result));
+        } else {
+            console.log("PASS " + outcome.fileName + " - " + outcome.name);
         }
-        console.log("  result: " + JSON.stringify(mutationOutcome.result));
-    } else {
-        console.log("PASS " + mutationOutcome.fileName + " - " + mutationOutcome.name);
-    }
+    });
 
     console.log("");
-    console.log("Executed " + (files.length + 1) + " test case(s), " + failed.length + " failed.");
+    console.log("Executed " + (files.length + inlineOutcomes.length) + " test case(s), " + failed.length + " failed.");
 
     if (failed.length > 0) {
         process.exit(1);

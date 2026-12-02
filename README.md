@@ -29,6 +29,7 @@ The article explains the motivation behind the validator, shows why UI validatio
 - [Number Rules](#number-rules)
 - [Boolean Rules](#boolean-rules)
 - [Date Rules](#date-rules)
+- [Array Rules](#array-rules)
 - [Object Comparison with backendDTO](#object-comparison-with-backenddto)
 - [Missing Values](#missing-values)
 - [Custom Messages](#custom-messages)
@@ -62,7 +63,7 @@ Return value:
 
 If validation fails, `valid` is set to `false` and `errors` contains unique error messages.
 
-`backendDTO` can be `null` or `{}` when the policy only contains primitive validation rules (`string`, `number`, `boolean`, or `date`). It is required only when object comparison rules are used, because `type: "object"` compares values from `userDTO` against reference values from `backendDTO`.
+`backendDTO` can be omitted, `null`, or `{}` for `string`, `number`, `boolean`, `date`, and `array` rules. `type: "object"` requires reference values from `backendDTO`.
 
 ## Policy Format
 
@@ -216,7 +217,7 @@ Rules read values from `userDTO` through `path`.
 | Quoted key     | `customProperties["a.b"]`  | Read property names with special characters or dots. |
 | Multiple paths | `["portStart", "portEnd"]` | Evaluate values from several paths together.         |
 
-With `strictPath: true`, array fields must be addressed explicitly with `[n]` or `[*]`. This helps detect ambiguous policies early.
+With `strictPath: true`, scalar rules must address array fields with `[n]` or `[*]`. An array rule can also select an array directly at the end of its path. See [Array Rules](#array-rules).
 
 ## Rule Structure
 
@@ -234,17 +235,17 @@ Common options:
 
 | Option           | Description                                                       |
 | ---------------- | ----------------------------------------------------------------- |
-| `path`           | String or array of strings. Not required for `type: "object"`.    |
-| `type`           | `string`, `number`, `boolean`, `date`, or `object`.               |
+| `path`           | A single string for `array` rules. Scalar rules accept a string or array of strings. `object` rules use `leftPath` and `rightPath`. |
+| `type`           | `string`, `number`, `boolean`, `date`, `array`, or `object`.        |
 | `onMissing`      | Behavior when no value is found: `pass` default, `warn`, `fail`.  |
 | `anyMatch`       | For multiple resolved values, at least one valid value is enough. |
 | `noneMatch`      | No resolved value may satisfy the rule.                           |
 | `errorMessage`   | Custom error message as a string or function.                     |
 | `missingMessage` | Custom message for missing paths as a string or function.         |
 | `warningMessage` | Custom warning message for `onMissing: "warn"`.                   |
-| `strictPath`     | Requires explicit array paths.                                    |
+| `strictPath`     | Requires explicit array traversal. Defaults to `false`.           |
 
-`anyMatch` and `noneMatch` cannot be enabled at the same time.
+`anyMatch` and `noneMatch` cannot be enabled at the same time. Array rules reject `anyMatch`, `noneMatch`, and `join`.
 
 The policy array itself is evaluated as an implicit AND: all rules must pass for `result.valid` to be `true`. If multiple conditions must be satisfied for the same value, add multiple rules for the same `path`.
 
@@ -472,6 +473,59 @@ Supported options:
 | `gt`, `gte`, `lt`, `lte` | Compare against `referenceDate` or the current time. |
 
 Note: `min` and `max` use `System.getDateFromFormat(...)` in the script and are therefore intended for the Aria/vRO runtime.
+
+## Array Rules
+
+`type: "array"` validates the collection selected by one string `path`. Use it for dense arrays of strings, finite numbers, and booleans. Arrays may mix these types. Scalars, objects, nested arrays, `null`, `undefined`, `NaN`, `Infinity`, and sparse arrays fail validation. Comparisons use strict equality, so `"1"`, `1`, and `true` are distinct values.
+
+Array rules take their comparison values from the policy and can run without `backendDTO`. Use `type: "object"` to compare complex structures, including arrays of objects or nested arrays, with backend data. See [Object Comparison with backendDTO](#object-comparison-with-backenddto).
+
+| Option | Description | Default |
+| ------ | ----------- | ------- |
+| `eq` | The collection must equal this primitive array. | Unset |
+| `neq` | The collection must differ from this primitive array. | Unset |
+| `anyOf` | The collection must equal at least one alternative. Provide a non-empty list of primitive arrays. | Unset |
+| `contains` | Every value in this primitive array must occur in the collection. | Unset |
+| `notContains` | No value in this primitive array may occur in the collection. | Unset |
+| `allowedValues` | Every collection element must occur in this primitive array. | Unset |
+| `notAllowedValues` | No collection element may occur in this primitive array. | Unset |
+| `length` | Requires an exact element count. | Unset |
+| `minLength` | Requires at least this many elements. | Unset |
+| `maxLength` | Allows at most this many elements. | Unset |
+| `unique` | Set to `true` to reject duplicate elements. | `false` |
+| `ignoreOrder` | Set to `true` to ignore order for `eq`, `neq`, and `anyOf`. | `false` |
+
+All configured constraints must pass. Length constraints take non-negative integers and must be consistent with each other. Equality always compares the full array and counts duplicates. For example, `[1, 1, 2]` equals `[2, 1, 1]` with `ignoreOrder: true` and differs from `[1, 2, 2]`. Membership checks do not count occurrences, so `[1]` satisfies `contains: [1, 1]`.
+
+Given `ids: ["a", "b"]` and `FwRules: [{ Id: "a" }, { Id: "b" }]` in `userDTO`, `ids`, `ids[*]`, and `FwRules[*].Id` all select the collection `["a", "b"]`. A direct path selects the array itself. A wildcard path collects the selected values in path order. Nested arrays require explicit indexing or expansion in the path. For example, `groups[*].ids[*]` selects elements of the inner arrays, while `groups[*].ids` selects the inner arrays as elements and fails primitive array validation. With `strictPath: true`, `ids` is valid when it selects the final array and `FwRules.Id` requires an explicit index or wildcard.
+
+An existing empty array is evaluated against the rule, including when an empty wildcard expansion yields `[]`. An absent property, missing intermediate property, out-of-range index, or incomplete wildcard projection uses `onMissing` (`pass` by default, `warn`, or `fail`). For example, `FwRules[*].Id` uses `onMissing` when an item lacks `Id`, even if the IDs found so far match `eq`. Incompatible values fail validation, including when another branch of the same projection is missing. Use `errorMessage`, `missingMessage`, and `warningMessage` to customize the corresponding messages.
+
+```javascript
+var policy = [
+  {
+    path: "FwRules[*].Id",
+    type: "array",
+    eq: ["fw-001", "fw-002"],
+    ignoreOrder: true,
+    unique: true,
+    onMissing: "fail",
+    errorMessage: "The selected firewall rules do not match the approved rules."
+  },
+  {
+    path: "ports",
+    type: "array",
+    anyOf: [[443], [443, 8443]]
+  },
+  {
+    path: "environments",
+    type: "array",
+    allowedValues: ["dev", "test", "prod"],
+    minLength: 1,
+    maxLength: 3
+  }
+];
+```
 
 ## Object Comparison with backendDTO
 

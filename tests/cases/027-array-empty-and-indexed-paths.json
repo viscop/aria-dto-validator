@@ -1,0 +1,17 @@
+{
+  "name": "empty arrays, indexed arrays, and explicit nested projections",
+  "userDTO": {
+    "ids": [],
+    "groups": [{ "member.ids": [1, 2] }, { "member.ids": [] }, { "member.ids": [3] }],
+    "[*]": [true]
+  },
+  "policy": [
+    { "path": "ids", "type": "array", "eq": [], "ignoreOrder": true, "onMissing": "fail", "length": 0 },
+    { "path": "ids[*]", "type": "array", "anyOf": [[]], "onMissing": "fail" },
+    { "path": "ids[*].Id", "type": "array", "eq": [], "onMissing": "fail" },
+    { "path": "groups[0][\"member.ids\"]", "type": "array", "eq": [1, 2], "strictPath": true },
+    { "path": "groups[*][\"member.ids\"][*]", "type": "array", "eq": [1, 2, 3], "onMissing": "fail" },
+    { "path": "[\"[*]\"]", "type": "array", "eq": [true] }
+  ],
+  "expected": { "valid": true }
+}

@@ -1,0 +1,39 @@
+{
+  "name": "array rules enforce each configured constraint",
+  "userDTO": { "ids": [1, 1, 2], "single": [1] },
+  "policy": [
+    { "path": "ids", "type": "array", "eq": [2, 1, 1], "errorMessage": "Ordered eq failed" },
+    { "path": "ids", "type": "array", "eq": [1, 2], "ignoreOrder": true, "errorMessage": "Different lengths failed" },
+    { "path": "ids", "type": "array", "eq": [1, 2, 2], "ignoreOrder": true, "errorMessage": "Different multiplicities failed" },
+    { "path": "single", "type": "array", "eq": ["1"], "ignoreOrder": true, "errorMessage": "Strict equality failed" },
+    { "path": "ids", "type": "array", "neq": [2, 1, 1], "ignoreOrder": true },
+    { "path": "ids", "type": "array", "anyOf": [[2, 1, 1], [1, 2]], "ignoreOrder": false },
+    { "path": "ids", "type": "array", "eq": [1, 1, 2], "contains": ["2"] },
+    { "path": "ids", "type": "array", "notContains": [9, 2, 2] },
+    { "path": "ids", "type": "array", "allowedValues": [1, "2"] },
+    { "path": "ids", "type": "array", "notAllowedValues": [1] },
+    { "path": "ids", "type": "array", "length": 2 },
+    { "path": "ids", "type": "array", "minLength": 4 },
+    { "path": "ids", "type": "array", "maxLength": 0 },
+    { "path": "ids", "type": "array", "unique": true }
+  ],
+  "expected": {
+    "valid": false,
+    "errorIncludes": [
+      "Ordered eq failed",
+      "Different lengths failed",
+      "Different multiplicities failed",
+      "Strict equality failed",
+      "Array equals forbidden array (neq)",
+      "Array does not match any alternative (anyOf)",
+      "Array is missing a required value (contains)",
+      "Array contains a forbidden value (notContains)",
+      "Array contains an element outside allowedValues",
+      "Array contains an element in notAllowedValues",
+      "Array does not match required length",
+      "Array is shorter than minLength",
+      "Array is longer than maxLength",
+      "Array contains duplicate elements"
+    ]
+  }
+}

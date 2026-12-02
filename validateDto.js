@@ -630,14 +630,18 @@ function tokenizePath(path) {
  *
  * @param {Object} dto
  * @param {string} path
- * @param {{strictPath?:boolean}} options
- * @returns {Array<*>}
+ * @param {{strictPath?:boolean, arrayRule?:boolean}} options
+ * @returns {Array<*>|{value:*, missing:boolean}}
  */
 function resolvePath(dto, path, options) {
     if (typeof path !== "string") return [];
     options = options || {};
 
     var tokens = tokenizePath(path);
+    if (options.arrayRule === true) {
+        return resolveArrayPath(dto, path, tokens, options.strictPath === true);
+    }
+
     var values = [dto];
 
     for (var t = 0; t < tokens.length; t++) {
@@ -685,6 +689,68 @@ function resolvePath(dto, path, options) {
     }
 
     return values;
+}
+
+/**
+ * Resolves one array or collects all values selected by wildcard tokens.
+ * Tracks missing branches separately from empty expansions and incompatible data.
+ */
+function resolveArrayPath(dto, path, tokens, strictPath) {
+    var values = [dto];
+    var hasWildcard = false;
+    var missing = false;
+    var pathLabel = "Invalid path '" + path + "': ";
+
+    if (tokens.length === 0) throw new Error(pathLabel + "expected a path segment.");
+
+    for (var t = 0; t < tokens.length; t++) {
+        var token = tokens[t];
+        var wildcard = token.type === "index" && token.index === "*";
+        var nextValues = [];
+        hasWildcard = hasWildcard || wildcard;
+
+        for (var j = 0; j < values.length; j++) {
+            var current = values[j];
+            if (token.type === "prop") {
+                if (current === null || typeof current !== "object" || Array.isArray(current)) {
+                    throw new Error(pathLabel + "expected an object before property '" + token.key + "'.");
+                }
+                if (!Object.prototype.hasOwnProperty.call(current, token.key)) {
+                    missing = true;
+                    continue;
+                }
+
+                var value = current[token.key];
+                var nextToken = tokens[t + 1];
+                if (strictPath && Array.isArray(value) && nextToken && nextToken.type !== "index") {
+                    throw new Error(pathLabel + "segment '" + token.key + "' is an array but no [*] or [n] was specified.");
+                }
+                nextValues.push(value);
+                continue;
+            }
+
+            if (!Array.isArray(current)) {
+                throw new Error(pathLabel + "expected an array before [" + token.index + "].");
+            }
+            if (!wildcard && token.index >= current.length) {
+                missing = true;
+                continue;
+            }
+
+            var start = wildcard ? 0 : token.index;
+            var end = wildcard ? current.length : start + 1;
+            for (var i = start; i < end; i++) {
+                if (!Object.prototype.hasOwnProperty.call(current, i)) {
+                    throw new Error(pathLabel + "sparse array at index " + i + ".");
+                }
+                nextValues.push(current[i]);
+            }
+        }
+
+        values = nextValues;
+    }
+
+    return { value: hasWildcard ? values : values[0], missing: missing };
 }
 
 /**
@@ -1651,6 +1717,116 @@ function validateDate(value, schema) {
 }
 
 /**
+ * Returns a validation error if the value is not a dense array of supported primitives.
+ */
+function getPrimitiveArrayError(value) {
+    if (!Array.isArray(value)) return "Value is not an array";
+
+    for (var i = 0; i < value.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(value, i)) {
+            return "Sparse array at index " + i;
+        }
+
+        var item = value[i];
+        var type = typeof item;
+        if (type !== "string" && type !== "boolean" && !(type === "number" && isFinite(item))) {
+            return "Array element at index " + i + " must be a string, finite number, or boolean";
+        }
+    }
+
+    return null;
+}
+
+/**
+ * Builds a key that preserves strict equality for supported primitive values.
+ */
+function primitiveArrayKey(value) {
+    return typeof value + ":" + value;
+}
+
+/**
+ * Compares primitive arrays without changing their order or losing multiplicity.
+ */
+function primitiveArraysEqual(actual, expected, ignoreOrder) {
+    if (actual.length !== expected.length) return false;
+
+    var i;
+    if (!ignoreOrder) {
+        for (i = 0; i < actual.length; i++) {
+            if (actual[i] !== expected[i]) return false;
+        }
+        return true;
+    }
+
+    var counts = Object.create(null);
+    for (i = 0; i < actual.length; i++) {
+        var actualKey = primitiveArrayKey(actual[i]);
+        counts[actualKey] = (counts[actualKey] || 0) + 1;
+    }
+    for (i = 0; i < expected.length; i++) {
+        var expectedKey = primitiveArrayKey(expected[i]);
+        if (!counts[expectedKey]) return false;
+        counts[expectedKey]--;
+    }
+    return true;
+}
+
+/**
+ * Validates a resolved collection against all configured array constraints.
+ */
+function validateArray(value, schema) {
+    function error(message) {
+        return { valid: false, error: message };
+    }
+
+    var invalid = getPrimitiveArrayError(value);
+    if (invalid) return error(invalid);
+
+    if (schema.length !== undefined && value.length !== schema.length) return error("Array does not match required length");
+    if (schema.minLength !== undefined && value.length < schema.minLength) return error("Array is shorter than minLength");
+    if (schema.maxLength !== undefined && value.length > schema.maxLength) return error("Array is longer than maxLength");
+
+    if (schema.unique === true) {
+        var seen = Object.create(null);
+        for (var i = 0; i < value.length; i++) {
+            var key = primitiveArrayKey(value[i]);
+            if (seen[key]) return error("Array contains duplicate elements");
+            seen[key] = true;
+        }
+    }
+
+    var ignoreOrder = schema.ignoreOrder === true;
+    if (schema.eq && !primitiveArraysEqual(value, schema.eq, ignoreOrder)) {
+        return error("Array does not equal expected array (eq)");
+    }
+    if (schema.neq && primitiveArraysEqual(value, schema.neq, ignoreOrder)) {
+        return error("Array equals forbidden array (neq)");
+    }
+    if (schema.anyOf && !schema.anyOf.some(function (alternative) {
+        return primitiveArraysEqual(value, alternative, ignoreOrder);
+    })) {
+        return error("Array does not match any alternative (anyOf)");
+    }
+
+    function isPresent(item) {
+        return Array.prototype.indexOf.call(value, item) !== -1;
+    }
+
+    if (schema.contains && !schema.contains.every(isPresent)) return error("Array is missing a required value (contains)");
+    if (schema.notContains && schema.notContains.some(isPresent)) return error("Array contains a forbidden value (notContains)");
+    if (schema.allowedValues && !Array.prototype.every.call(value, function (item) {
+        return schema.allowedValues.indexOf(item) !== -1;
+    })) {
+        return error("Array contains an element outside allowedValues");
+    }
+    if (schema.notAllowedValues && schema.notAllowedValues.some(isPresent)) {
+        return error("Array contains an element in notAllowedValues");
+    }
+
+    return { valid: true };
+}
+
+/**
  * Dispatches validation based on schema.type.
  *
  * @param {*} value
@@ -1704,7 +1880,7 @@ function coerceValueByType(value, schema) {
 // ============================================================================
 
 /**
- * Validates a userDTO against a list of rules. Primitive rules are evaluated against userDTO only.
+ * Validates a userDTO against a list of rules. Scalar and array rules use userDTO only.
  * Object-compare rules (type:"object") are evaluated against userDTO vs backendDTO.
  *
  * errorMessage and missingMessage may be strings or functions(ctx).
@@ -1860,6 +2036,32 @@ function validateDtoMulti(userDTO, backendDTO, rules) {
         }
     }
 
+    /**
+     * Evaluates the resolved array, applying missing policy to incomplete projections.
+     */
+    function evalArrayAgainstRule(rule, resolved) {
+        var error;
+        if (resolved.missing) {
+            // Incompatible values still fail when another projection branch is missing.
+            error = resolved.value === undefined ? null : getPrimitiveArrayError(resolved.value);
+            if (!error) {
+                addMissing(rule, rule.path);
+                return;
+            }
+        } else {
+            error = validateArray(resolved.value, rule).error;
+        }
+
+        if (error) {
+            addRuleError(rule, error, {
+                value: resolved.value,
+                path: rule.path,
+                paths: rule.path,
+                reason: error
+            });
+        }
+    }
+
     for (var r = 0; r < rules.length; r++) {
         var rule = rules[r];
         var strict = rule.strictPath === true;
@@ -1935,9 +2137,10 @@ function validateDtoMulti(userDTO, backendDTO, rules) {
             continue;
         }
 
-        var values = [];
+        var isArrayRule = rule.type === "array";
+        var pathResult;
         try {
-            values = resolvePath(userDTO, rule.path, { strictPath: strict });
+            pathResult = resolvePath(userDTO, rule.path, { strictPath: strict, arrayRule: isArrayRule });
         } catch (eSingle) {
             addRuleError(rule, eSingle.message, {
                 error: eSingle,
@@ -1947,7 +2150,11 @@ function validateDtoMulti(userDTO, backendDTO, rules) {
             continue;
         }
 
-        evalValuesAgainstRule(rule, values, String(rule.path));
+        if (isArrayRule) {
+            evalArrayAgainstRule(rule, pathResult);
+        } else {
+            evalValuesAgainstRule(rule, pathResult, String(rule.path));
+        }
     }
 
     return {
@@ -1960,6 +2167,68 @@ function validateDtoMulti(userDTO, backendDTO, rules) {
 // ============================================================================
 // Single Entry Point: validate(policyArray, userDTO, backendDTO)
 // ============================================================================
+
+/**
+ * Checks array-specific options before the rule is cloned for validation.
+ */
+function assertArrayRuleQuality(rule) {
+    function hasOption(name) {
+        return Object.prototype.hasOwnProperty.call(rule, name);
+    }
+
+    if (typeof rule.path !== "string" || !rule.path.trim()) {
+        throw new Error("Policy rule.type:'array' requires a non-empty string path");
+    }
+
+    ["anyMatch", "noneMatch", "join"].forEach(function (name) {
+        if (hasOption(name)) {
+            throw new Error("Policy rule.type:'array' does not support " + name);
+        }
+    });
+
+    function assertPrimitiveArray(name, value) {
+        var error = getPrimitiveArrayError(value);
+        if (error) throw new Error("Policy rule." + name + " must be a primitive array. " + error);
+    }
+
+    ["eq", "neq", "contains", "notContains", "allowedValues", "notAllowedValues"].forEach(function (name) {
+        if (hasOption(name)) assertPrimitiveArray(name, rule[name]);
+    });
+
+    if (hasOption("anyOf")) {
+        var alternatives = rule.anyOf;
+        if (!Array.isArray(alternatives) || alternatives.length === 0) {
+            throw new Error("Policy rule.anyOf must be a non-empty array of primitive arrays");
+        }
+        for (var i = 0; i < alternatives.length; i++) {
+            if (!Object.prototype.hasOwnProperty.call(alternatives, i)) {
+                throw new Error("Policy rule.anyOf must not be sparse (index " + i + ")");
+            }
+            assertPrimitiveArray("anyOf[" + i + "]", alternatives[i]);
+        }
+    }
+
+    ["length", "minLength", "maxLength"].forEach(function (name) {
+        if (hasOption(name) && (!isIntegerLikeNumber(rule[name]) || rule[name] < 0)) {
+            throw new Error("Policy rule." + name + " must be a non-negative integer");
+        }
+    });
+    if (rule.minLength > rule.maxLength) {
+        throw new Error("Policy rule.minLength cannot exceed maxLength");
+    }
+    if (rule.length < rule.minLength || rule.length > rule.maxLength) {
+        throw new Error("Policy rule.length must be within minLength and maxLength");
+    }
+
+    ["unique", "ignoreOrder", "strictPath"].forEach(function (name) {
+        if (hasOption(name) && typeof rule[name] !== "boolean") {
+            throw new Error("Policy rule." + name + " must be a boolean");
+        }
+    });
+    if (hasOption("onMissing") && ["pass", "warn", "fail"].indexOf(rule.onMissing) === -1) {
+        throw new Error("Policy rule.onMissing must be 'pass', 'warn', or 'fail'");
+    }
+}
 
 /**
  * Validates the quality of a policy rule.
@@ -2014,6 +2283,11 @@ function assertRuleQuality(rule) {
             throw new Error("Policy rule.type:'object' does not support join");
         }
 
+        return;
+    }
+
+    if (rule.type === "array") {
+        assertArrayRuleQuality(rule);
         return;
     }
 

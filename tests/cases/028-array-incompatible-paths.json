@@ -1,0 +1,34 @@
+{
+  "name": "incompatible paths and values fail even when missing paths pass",
+  "userDTO": {
+    "scalar": 1,
+    "object": {},
+    "empty": [],
+    "nested": [[1]],
+    "rules": [{}, { "Id": null }],
+    "nullParent": null
+  },
+  "policy": [
+    { "path": "scalar", "type": "array", "eq": [1], "errorMessage": "Scalar is incompatible" },
+    { "path": "object", "type": "array", "errorMessage": "Object is incompatible" },
+    { "path": "object[*]", "type": "array", "eq": [], "errorMessage": "Wildcard target is incompatible" },
+    { "path": "empty[*]", "type": "array", "minLength": 1 },
+    { "path": "nested[*]", "type": "array", "errorMessage": "Nested array is incompatible" },
+    { "path": "rules[*].Id", "type": "array", "onMissing": "pass", "errorMessage": "Null element is incompatible" },
+    { "path": "rules.Id", "type": "array", "strictPath": true },
+    { "path": "nullParent.ids", "type": "array", "errorMessage": "Null parent is incompatible" }
+  ],
+  "expected": {
+    "valid": false,
+    "errorIncludes": [
+      "Scalar is incompatible",
+      "Object is incompatible",
+      "Wildcard target is incompatible",
+      "Array is shorter than minLength",
+      "Nested array is incompatible",
+      "Null element is incompatible",
+      "segment 'rules' is an array but no [*] or [n] was specified",
+      "Null parent is incompatible"
+    ]
+  }
+}
